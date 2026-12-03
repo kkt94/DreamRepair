@@ -1,0 +1,235 @@
+diff --git a/pretrained_models/configs/modeling_prismatic.py b/pretrained_models/configs/modeling_prismatic.py
+index 945d03e..3c576b5 100644
+--- a/pretrained_models/configs/modeling_prismatic.py
++++ b/pretrained_models/configs/modeling_prismatic.py
+@@ -469,7 +469,14 @@ class PrismaticForConditionalGeneration(PrismaticPreTrainedModel):
+             patch_features = self.vision_backbone(pixel_values)  # (bsz, 256 * num_images, D)
+ 
+         # Project patch embeddings into language embedding space
+-        return self.projector(patch_features)
++        projected_patch_embeddings = self.projector(patch_features)
++
++        # Optional per-camera reliability gate (prismatic/models/view_gate.py), attached at runtime when used.
++        # Its logits are kept on the module so that a training loss can supervise them.
++        view_gate = getattr(self, "view_gate", None)
++        if view_gate is not None:
++            projected_patch_embeddings, self.last_view_logits = view_gate(projected_patch_embeddings, language_embeddings)
++        return projected_patch_embeddings
+ 
+     def _process_proprio_features(self, projected_patch_embeddings, proprio, proprio_projector):
+         """Process proprioceptive features and append to vision features"""
+diff --git a/prismatic/extern/hf/modeling_prismatic.py b/prismatic/extern/hf/modeling_prismatic.py
+index 945d03e..3c576b5 100644
+--- a/prismatic/extern/hf/modeling_prismatic.py
++++ b/prismatic/extern/hf/modeling_prismatic.py
+@@ -469,7 +469,14 @@ class PrismaticForConditionalGeneration(PrismaticPreTrainedModel):
+             patch_features = self.vision_backbone(pixel_values)  # (bsz, 256 * num_images, D)
+ 
+         # Project patch embeddings into language embedding space
+-        return self.projector(patch_features)
++        projected_patch_embeddings = self.projector(patch_features)
++
++        # Optional per-camera reliability gate (prismatic/models/view_gate.py), attached at runtime when used.
++        # Its logits are kept on the module so that a training loss can supervise them.
++        view_gate = getattr(self, "view_gate", None)
++        if view_gate is not None:
++            projected_patch_embeddings, self.last_view_logits = view_gate(projected_patch_embeddings, language_embeddings)
++        return projected_patch_embeddings
+ 
+     def _process_proprio_features(self, projected_patch_embeddings, proprio, proprio_projector):
+         """Process proprioceptive features and append to vision features"""
+diff --git a/prismatic/vla/datasets/datasets.py b/prismatic/vla/datasets/datasets.py
+index 2f2daff..93adb69 100644
+--- a/prismatic/vla/datasets/datasets.py
++++ b/prismatic/vla/datasets/datasets.py
+@@ -23,6 +23,7 @@ from prismatic.vla.action_tokenizer import ActionTokenizer
+ from prismatic.vla.constants import ACTION_DIM, ACTION_PROPRIO_NORMALIZATION_TYPE, ACTION_TOKEN_BEGIN_IDX, IGNORE_INDEX, NUM_ACTIONS_CHUNK, PROPRIO_DIM, STOP_INDEX, NUM_TOKENS
+ from prismatic.vla.datasets.rlds import make_interleaved_dataset, make_single_dataset
+ from prismatic.vla.datasets.rlds.oxe import OXE_NAMED_MIXTURES, get_oxe_dataset_kwargs_and_weights
++from prismatic.vla.datasets.rlds.oxe.mixtures import OXE_MIXTURE_FRAME_MATCH, OXE_MIXTURE_SHARED_STATISTICS
+ 
+ 
+ 
+@@ -180,6 +181,16 @@ class RLDSDataset(IterableDataset):
+             load_language=True,
+             action_proprio_normalization_type=ACTION_PROPRIO_NORMALIZATION_TYPE,
+         )
++        # Unified multi-suite model: one shared normalization for every member (vla/tools/pooled_stats.py) and
++        # frame-matched weights for generated rollouts (see oxe/mixtures.py). Other mixtures are unaffected.
++        shared_stats = OXE_MIXTURE_SHARED_STATISTICS.get(self.data_mix)
++        if shared_stats is not None:
++            for kw in per_dataset_kwargs:
++                kw["statistics_override"] = str(Path(data_root_dir) / shared_stats)
++        frame_match = None
++        if self.data_mix in OXE_MIXTURE_FRAME_MATCH:
++            names = [kw["name"] for kw in per_dataset_kwargs]
++            frame_match = {names.index(d): names.index(r) for d, r in OXE_MIXTURE_FRAME_MATCH[self.data_mix].items()}
+         rlds_config = dict(
+             traj_transform_kwargs=dict(
+                 window_size=1,                                      # If we wanted to feed / predict more than one step
+@@ -199,6 +210,8 @@ class RLDSDataset(IterableDataset):
+             traj_read_threads=len(mixture_spec),
+             train=train,
+         )
++        if frame_match:
++            rlds_config["frame_match"] = frame_match
+ 
+         # If applicable, enable image augmentations
+         if image_aug:
+diff --git a/prismatic/vla/datasets/rlds/dataset.py b/prismatic/vla/datasets/rlds/dataset.py
+index f07215a..0534e0d 100644
+--- a/prismatic/vla/datasets/rlds/dataset.py
++++ b/prismatic/vla/datasets/rlds/dataset.py
+@@ -53,6 +53,7 @@ def make_dataset_from_rlds(
+     action_normalization_mask: Optional[List[bool]] = None,
+     num_parallel_reads: int = tf.data.AUTOTUNE,
+     num_parallel_calls: int = tf.data.AUTOTUNE,
++    statistics_override: Optional[str] = None,
+ ) -> Tuple[dl.DLataset, dict]:
+     """
+     This function is responsible for loading a specific RLDS dataset from storage and getting it into a standardized
+@@ -112,6 +113,11 @@ def make_dataset_from_rlds(
+             it's always exactly 0 or 1. By default, all action dimensions are normalized.
+         num_parallel_reads (int): number of parallel read workers. Default to AUTOTUNE.
+         num_parallel_calls (int): number of parallel calls for traj_map operations. Default to AUTOTUNE.
++        statistics_override (str, optional): path to a shared-statistics JSON (vla/tools/pooled_stats.py). Its
++            "action" / "proprio" entries replace this dataset's own, so every member of a mixture is normalized
++            identically; transition / trajectory counts stay the dataset's own (taken from the file's
++            "per_dataset" entry when listed there, which also avoids computing or caching statistics in the
++            dataset folder).
+     Returns:
+         Dataset of trajectories where each step has the following fields:
+         - observation:
+@@ -201,6 +207,23 @@ def make_dataset_from_rlds(
+ 
+     builder = tfds.builder(name, data_dir=data_dir)
+ 
++    # Shared statistics of a multi-dataset model (one normalization for all members; see `statistics_override`)
++    override = None
++    if statistics_override is not None:
++        with tf.io.gfile.GFile(statistics_override, "r") as f:
++            override = json.load(f)
++        if dataset_statistics is None and name in override.get("per_dataset", {}):
++            dataset_statistics = {"action": override["action"], "proprio": override["proprio"],
++                                  **override["per_dataset"][name]}
++        overwatch.info(f"Shared statistics {statistics_override} for {name}")
++
++    # A dataset that ships pinned statistics (vla/tools/distill_to_rlds.py: the original dataset's normalization, so
++    # that a mixture normalizes both datasets identically) uses them instead of computing its own
++    pinned = tf.io.gfile.join(builder.data_dir, "dataset_statistics_pinned.json")
++    if dataset_statistics is None and tf.io.gfile.exists(pinned):
++        overwatch.info(f"Using pinned dataset statistics {pinned}")
++        dataset_statistics = pinned
++
+     # load or compute dataset statistics
+     if isinstance(dataset_statistics, str):
+         with tf.io.gfile.GFile(dataset_statistics, "r") as f:
+@@ -219,6 +242,8 @@ def make_dataset_from_rlds(
+             ),
+             save_dir=builder.data_dir,
+         )
++    if override is not None:
++        dataset_statistics = dict(dataset_statistics, action=override["action"], proprio=override["proprio"])
+     dataset_statistics = tree_map(np.array, dataset_statistics)
+ 
+     # skip normalization for certain action dimensions
+@@ -463,6 +488,7 @@ def make_interleaved_dataset(
+     balance_weights: bool = False,
+     traj_transform_threads: Optional[int] = None,
+     traj_read_threads: Optional[int] = None,
++    frame_match: Optional[Dict[int, int]] = None,
+ ) -> dl.DLataset:
+     """
+     Creates an interleaved dataset from list of dataset configs (kwargs). Returns a dataset of batched frames.
+@@ -479,6 +505,9 @@ def make_interleaved_dataset(
+         frame_transform_kwargs: kwargs passed to `apply_frame_transforms`.
+         batch_size: batch size, if not provided output is not batched.
+         balance_weights: if True, the sample weights are multiplied by the number of frames in each dataset.
++        frame_match: optional {index: reference index}; the weight of dataset `index` is set so that it contributes
++            exactly as many sampled frames as dataset `reference` (requires balance_weights; used for ~50/50 mixtures
++            of original demos and generated rollouts whose size is only known after generation).
+             This makes it so that, if all the sample weights are equal, one full iteration through the interleaved
+             dataset will correspond to one full iteration through each individual dataset (only in expectation,
+             since in practice the sampling is random).
+@@ -508,6 +537,13 @@ def make_interleaved_dataset(
+         dataset_sizes.append(dataset_statistics["num_transitions"])
+         all_dataset_statistics[dataset_kwargs["name"]] = dataset_statistics
+ 
++    if frame_match:
++        assert balance_weights, "frame_match is defined for frame-proportional (balanced) sampling"
++        sample_weights = list(sample_weights)
++        for idx, ref in frame_match.items():
++            sample_weights[idx] = sample_weights[ref] * dataset_sizes[ref] / dataset_sizes[idx]
++            assert sample_weights[idx] != 1.0 or idx == ref, "matched weight must not mark a primary dataset"
++
+     # Get the indices of the "primary" datasets (i.e., datasets with sample_weight == 1.0)
+     primary_dataset_indices = np.array([idx for idx in range(len(sample_weights)) if sample_weights[idx] == 1.0])
+ 
+diff --git a/prismatic/vla/datasets/rlds/oxe/configs.py b/prismatic/vla/datasets/rlds/oxe/configs.py
+index 1367cd7..16948cf 100644
+--- a/prismatic/vla/datasets/rlds/oxe/configs.py
++++ b/prismatic/vla/datasets/rlds/oxe/configs.py
+@@ -721,3 +721,12 @@ OXE_DATASET_CONFIGS = {
+         "action_encoding": ActionEncoding.JOINT_POS_BIMANUAL,
+     },
+ }
++
++# Correction-distillation rollouts (vla/tools/gen_corrected_rollouts.py -> vla/tools/distill_to_rlds.py): same RLDS
++# layout as the original LIBERO datasets.
++for _suite in ("libero_spatial", "libero_object", "libero_goal", "libero_10"):
++    OXE_DATASET_CONFIGS[f"{_suite}_corrected_v2"] = dict(OXE_DATASET_CONFIGS[f"{_suite}_no_noops"])
++
++# Unified-model correction-distillation rollouts (vla/logs/run_unified_distill.sh): same RLDS layout
++for _suite in ("libero_spatial", "libero_object", "libero_goal", "libero_10"):
++    OXE_DATASET_CONFIGS[f"{_suite}_corrected_u4"] = dict(OXE_DATASET_CONFIGS[f"{_suite}_no_noops"])
+diff --git a/prismatic/vla/datasets/rlds/oxe/mixtures.py b/prismatic/vla/datasets/rlds/oxe/mixtures.py
+index c5a2862..2eee01b 100644
+--- a/prismatic/vla/datasets/rlds/oxe/mixtures.py
++++ b/prismatic/vla/datasets/rlds/oxe/mixtures.py
+@@ -228,3 +228,30 @@ OXE_NAMED_MIXTURES: Dict[str, List[Tuple[str, float]]] = {
+     ],
+ # fmt: on
+ }
++
++# Correction distillation: original demos + corrected rollouts (vla/tools/distill_to_rlds.py). RLDSDataset uses
++# balance_weights=True, so with equal weights frames are sampled in proportion to each dataset's transition count.
++for _suite in ("libero_spatial", "libero_object", "libero_goal", "libero_10"):
++    OXE_NAMED_MIXTURES[f"{_suite}_distill_v2"] = [(f"{_suite}_no_noops", 1.0), (f"{_suite}_corrected_v2", 0.22)]  # ~50/50 by frames (est. 53k vs 240k)
++
++# === Unified 4-suite LIBERO model (vla/UNIFIED_PLAN.md) ===
++# One normalization for all suites: every member is normalized with ONE shared statistics file
++# (vla/tools/pooled_stats.py -> <data_root_dir>/libero_4suites_shared_statistics.json: q01/q99 = per-dimension envelope
++# of the four suites' own q01/q99, so no suite is clipped more than by its own statistics), so the same raw action is
++# the same network target in every suite and all unnorm keys of the checkpoint hold identical statistics.
++_LIBERO_SUITES = ("libero_spatial", "libero_object", "libero_goal", "libero_10")
++OXE_NAMED_MIXTURES["libero_4suites_shared"] = [(f"{s}_no_noops", 1.0) for s in _LIBERO_SUITES]   # frames-proportional
++# Distillation: demos + corrected rollouts of the unified model; each suite's rollouts contribute as many sampled frames
++# as that suite's demos (OXE_MIXTURE_FRAME_MATCH), i.e. 50/50 by frames overall and within every suite.
++OXE_NAMED_MIXTURES["libero_4suites_distill_u4"] = (
++    [(f"{s}_no_noops", 1.0) for s in _LIBERO_SUITES] + [(f"{s}_corrected_u4", 0.5) for s in _LIBERO_SUITES]
++)
++# mixture -> shared-statistics file (relative to data_root_dir), used by RLDSDataset (statistics_override)
++OXE_MIXTURE_SHARED_STATISTICS = {
++    "libero_4suites_shared": "libero_4suites_shared_statistics.json",
++    "libero_4suites_distill_u4": "libero_4suites_shared_statistics.json",
++}
++# mixture -> {dataset: reference dataset}: the dataset's weight is set so that it yields as many frames as the reference
++OXE_MIXTURE_FRAME_MATCH = {
++    "libero_4suites_distill_u4": {f"{s}_corrected_u4": f"{s}_no_noops" for s in _LIBERO_SUITES},
++}
+diff --git a/prismatic/vla/datasets/rlds/oxe/transforms.py b/prismatic/vla/datasets/rlds/oxe/transforms.py
+index f253d4b..243c1c7 100644
+--- a/prismatic/vla/datasets/rlds/oxe/transforms.py
++++ b/prismatic/vla/datasets/rlds/oxe/transforms.py
+@@ -961,3 +961,11 @@ OXE_STANDARDIZATION_TRANSFORMS = {
+     "aloha1_scoop_X_into_bowl_45_demos": aloha_dataset_transform,
+     "aloha1_put_X_into_pot_300_demos": aloha_dataset_transform,
+ }
++
++# Correction-distillation rollouts (vla/tools/distill_to_rlds.py): same raw format as the original LIBERO datasets.
++for _suite in ("libero_spatial", "libero_object", "libero_goal", "libero_10"):
++    OXE_STANDARDIZATION_TRANSFORMS[f"{_suite}_corrected_v2"] = libero_dataset_transform
++
++# Unified-model correction-distillation rollouts (same raw format)
++for _suite in ("libero_spatial", "libero_object", "libero_goal", "libero_10"):
++    OXE_STANDARDIZATION_TRANSFORMS[f"{_suite}_corrected_u4"] = libero_dataset_transform

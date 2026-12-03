@@ -1,0 +1,229 @@
+diff --git a/cosmos_predict2/_src/interactive/callbacks/every_n_draw_sample_distilled.py b/cosmos_predict2/_src/interactive/callbacks/every_n_draw_sample_distilled.py
+index 7b82afb..c352067 100644
+--- a/cosmos_predict2/_src/interactive/callbacks/every_n_draw_sample_distilled.py
++++ b/cosmos_predict2/_src/interactive/callbacks/every_n_draw_sample_distilled.py
+@@ -71,8 +71,8 @@ def sample_batch_video(resolution: str = "512", batch_size: int = 1, num_frames:
+         "t5_text_embeddings": torch.randn(batch_size, 512, 1024).cuda(),
+         "fps": torch.randint(16, 32, (batch_size,)).cuda(),
+         "padding_mask": torch.zeros(batch_size, 1, h, w).cuda(),
+-        # Action tensor for action-conditioned models (num_action_per_chunk=12, action_dim=7)
+-        "action": torch.zeros(batch_size, 12, 7).cuda(),
++        # Action tensor for action-conditioned models (action_dim=7)
++        "action": torch.zeros(batch_size, num_frames - 1, 7).cuda(),  # one command per generated frame (12 for 13 frames)
+     }
+     return data_batch
+ 
+diff --git a/cosmos_predict2/_src/interactive/configs/registry_experiment/experiments_dmd2_ac_predict2p5.py b/cosmos_predict2/_src/interactive/configs/registry_experiment/experiments_dmd2_ac_predict2p5.py
+index a210e33..74fa6a2 100644
+--- a/cosmos_predict2/_src/interactive/configs/registry_experiment/experiments_dmd2_ac_predict2p5.py
++++ b/cosmos_predict2/_src/interactive/configs/registry_experiment/experiments_dmd2_ac_predict2p5.py
+@@ -211,9 +211,50 @@ for _item in [
+         node=_item,
+     )
+ 
+-    cs.store(
+-        group="experiment",
+-        package="_global_",
+-        name=f"{_item['job']['name']}_no_s3",
+-        node=_build_no_s3_run(_item),
+-    )
++    try:  # vla_rl: the official bridge teacher is S3-only; skip its no_s3 variant instead of failing the import
++        cs.store(
++            group="experiment",
++            package="_global_",
++            name=f"{_item['job']['name']}_no_s3",
++            node=_build_no_s3_run(_item),
++        )
++    except ValueError:
++        pass
++
++
++# vla_rl: DMD2 distillation of the LIBERO post-trained action-conditioned model (commanded actions, 256x256).
++# Teacher: the .pt given in $VLA_RL_TEACHER (converted EMA bf16 checkpoint of ac_libero_cmd_2b_256).
++import os as _os
++_bridge = deepcopy(dmd2_trigflow_distill_cosmos_predict2_2B_action_conditioned_bridge_13frame_256x320)
++_bridge["model"]["config"]["teacher_load_from"] = {"load_path": _os.environ.get("VLA_RL_TEACHER", _os.environ.get("DREAMREPAIR_HOME", ".") + "/log/teacher_model_ema_bf16.pt")}
++_real_get_ckpt = get_checkpoint_path
++get_checkpoint_path = lambda p: p          # local .pt: no checkpoint_db lookup
++dmd2_libero_cmd_2b_256_no_s3 = _build_no_s3_run(_bridge)
++get_checkpoint_path = _real_get_ckpt
++dmd2_libero_cmd_2b_256_no_s3["job"]["name"] = "dmd2_libero_cmd_2b_256"
++dmd2_libero_cmd_2b_256_no_s3["defaults"] = [
++    {"override /data_train": "libero_cmd_13frame_256_train"} if (hasattr(d, "keys") and "override /data_train" in d.keys()) else d
++    for d in dmd2_libero_cmd_2b_256_no_s3["defaults"]]
++dmd2_libero_cmd_2b_256_no_s3["model"]["config"]["teacher_load_from"] = {
++    "load_path": _os.environ.get("VLA_RL_TEACHER", _os.environ.get("DREAMREPAIR_HOME", ".") + "/log/teacher_model_ema_bf16.pt"), "credentials": None}
++dmd2_libero_cmd_2b_256_no_s3["dataloader_train"]["batch_size"] = 16
++for _k in ("dataset",):
++    dmd2_libero_cmd_2b_256_no_s3["dataloader_train"][_k]["video_size"] = [256, 256]
++dmd2_libero_cmd_2b_256_no_s3["dataloader_train"]["sampler"]["dataset"]["video_size"] = [256, 256]
++cs.store(group="experiment", package="_global_", name="dmd2_libero_cmd_2b_256", node=dmd2_libero_cmd_2b_256_no_s3)
++
++# vla_rl: DMD2 distillation of the two-view LIBERO model (third-person | wrist, 256x512); teacher = $VLA_RL_TEACHER
++# (converted EMA bf16 checkpoint of ac_libero_cmd2v_2b_256); half the batch of the single-view run (twice the tokens).
++dmd2_libero_cmd2v_2b_256_no_s3 = deepcopy(dmd2_libero_cmd_2b_256_no_s3)
++dmd2_libero_cmd2v_2b_256_no_s3["job"]["name"] = _os.environ.get("VLA_RL_DMD2_JOB", "dmd2_libero_cmd2v_2b_256")
++dmd2_libero_cmd2v_2b_256_no_s3["defaults"] = [
++    {"override /data_train": "libero_cmd2v_9frame_256_train"} if (hasattr(d, "keys") and "override /data_train" in d.keys()) else d
++    for d in dmd2_libero_cmd2v_2b_256_no_s3["defaults"]]
++dmd2_libero_cmd2v_2b_256_no_s3["dataloader_train"]["batch_size"] = 8
++for _n in ("net", "net_fake_score", "net_teacher"):
++    dmd2_libero_cmd2v_2b_256_no_s3["model"]["config"][_n]["action_dim"] = int(_os.environ.get("VLA_RL_ACTION_DIM", 7))
++dmd2_libero_cmd2v_2b_256_no_s3["model"]["config"]["state_t"] = 1 + 8 // 4          # 8-command chunks (9 frames)
++for _k in ("dataset",):
++    dmd2_libero_cmd2v_2b_256_no_s3["dataloader_train"][_k]["num_action_per_chunk"] = 8
++dmd2_libero_cmd2v_2b_256_no_s3["dataloader_train"]["sampler"]["dataset"]["num_action_per_chunk"] = 8
++cs.store(group="experiment", package="_global_", name="dmd2_libero_cmd2v_2b_256", node=dmd2_libero_cmd2v_2b_256_no_s3)
+diff --git a/cosmos_predict2/_src/interactive/methods/cosmos2_interactive_model.py b/cosmos_predict2/_src/interactive/methods/cosmos2_interactive_model.py
+index 4070cd2..7be9a5f 100644
+--- a/cosmos_predict2/_src/interactive/methods/cosmos2_interactive_model.py
++++ b/cosmos_predict2/_src/interactive/methods/cosmos2_interactive_model.py
+@@ -674,7 +674,7 @@ class Cosmos2InteractiveModel(ImaginaireModel):
+ 
+         # Video tokens
+         raw_state = data_batch[input_key]  # raw video
+-        latent_state = self.encode(raw_state).contiguous().float()  # latent state (i.e. video tokens)
++        latent_state = (data_batch["latent_cache"].to(raw_state.device) * self.sigma_data if "latent_cache" in data_batch else self.encode(raw_state)).contiguous().float()  # latent state (i.e. video tokens)
+ 
+         # Text embeddings: reuse precomputed ones if provided (inference scripts often pass them),
+         # otherwise compute online when enabled.
+diff --git a/cosmos_predict2/_src/predict2/action/configs/action_conditioned/data.py b/cosmos_predict2/_src/predict2/action/configs/action_conditioned/data.py
+index 6b45363..0cc3872 100644
+--- a/cosmos_predict2/_src/predict2/action/configs/action_conditioned/data.py
++++ b/cosmos_predict2/_src/predict2/action/configs/action_conditioned/data.py
+@@ -202,3 +202,63 @@ def register_training_and_val_data():
+     # Register gr00t_customized_gr1 data
+     if register_gr00t_customized_gr1_data is not None:
+         register_gr00t_customized_gr1_data()
++
++    # vla_rl: LIBERO commanded-action data (defined at the end of this module)
++    cs.store(group="data_train", package="dataloader_train", name="libero_cmd_13frame_256_train",
++             node=L(DataLoader)(dataset=libero_cmd_13frame_256_train_dataset,
++                                sampler=L(get_sampler)(dataset=libero_cmd_13frame_256_train_dataset), batch_size=1, drop_last=True,
++                                num_workers=16, persistent_workers=True, pin_memory=True, prefetch_factor=4))
++    cs.store(group="data_val", package="dataloader_val", name="libero_cmd_13frame_256_val",
++             node=L(DataLoader)(dataset=libero_cmd_13frame_256_val_dataset,
++                                sampler=L(get_sampler)(dataset=libero_cmd_13frame_256_val_dataset), batch_size=1, drop_last=True,
++                                num_workers=4, persistent_workers=True, pin_memory=True))
++    # vla_rl: two-view (third-person | wrist) LIBERO data, 8-command chunks
++    cs.store(group="data_train", package="dataloader_train", name="libero_cmd2v_9frame_256_train",
++             node=L(DataLoader)(dataset=libero_cmd2v_9frame_256_train_dataset,
++                                sampler=L(get_sampler)(dataset=libero_cmd2v_9frame_256_train_dataset), batch_size=1, drop_last=True,
++                                num_workers=16, persistent_workers=True, pin_memory=True, prefetch_factor=4))
++    cs.store(group="data_val", package="dataloader_val", name="libero_cmd2v_9frame_256_val",
++             node=L(DataLoader)(dataset=libero_cmd2v_9frame_256_val_dataset,
++                                sampler=L(get_sampler)(dataset=libero_cmd2v_9frame_256_val_dataset), batch_size=1, drop_last=True,
++                                num_workers=4, persistent_workers=True, pin_memory=True))
++
++
++# ------------------------------------------------------------
++# vla_rl: LIBERO (4 suites), commanded-action conditioning, 13 frames (12 actions) at 20 Hz, 256x256
++from cosmos_predict2._src.predict2.action.datasets.dataset_libero import Dataset_LIBERO_Cmd
++
++libero_base_path = os.environ.get("DREAMREPAIR_HOME", ".") + "/data/libero_cosmos/"
++libero_cmd_13frame_256_train_dataset = L(Dataset_LIBERO_Cmd)(
++    train_annotation_path=os.path.join(libero_base_path, "annotation/train"),
++    val_annotation_path=os.path.join(libero_base_path, "annotation/val"),
++    test_annotation_path=os.path.join(libero_base_path, "annotation/val"),
++    video_path=libero_base_path, fps_downsample_ratio=1, num_action_per_chunk=12, cam_ids=[0],
++    accumulate_action=False, video_size=[256, 256], val_start_frame_interval=1, mode="train",
++)
++libero_cmd_13frame_256_val_dataset = L(Dataset_LIBERO_Cmd)(
++    train_annotation_path=os.path.join(libero_base_path, "annotation/train"),
++    val_annotation_path=os.path.join(libero_base_path, "annotation/val"),
++    test_annotation_path=os.path.join(libero_base_path, "annotation/val"),
++    video_path=libero_base_path, fps_downsample_ratio=1, num_action_per_chunk=12, cam_ids=[0],
++    accumulate_action=False, video_size=[256, 256], val_start_frame_interval=1, mode="val",
++)
++
++# vla_rl: two-view LIBERO (third-person | wrist concatenated along the width -> 256x512 frames), 9 frames = 8 commands
++# (one VLA-Adapter-Pro / OpenVLA-OFT action chunk per world-model call)
++from cosmos_predict2._src.predict2.action.datasets.dataset_libero2v import Dataset_LIBERO_Cmd2V
++
++libero2v_base_path = os.environ.get("VLA_RL_DATA2V", os.environ.get("DREAMREPAIR_HOME", ".") + "/data/libero_cosmos2v/")
++libero_cmd2v_9frame_256_train_dataset = L(Dataset_LIBERO_Cmd2V)(
++    train_annotation_path=os.path.join(libero2v_base_path, "annotation/train"),
++    val_annotation_path=os.path.join(libero2v_base_path, "annotation/val"),
++    test_annotation_path=os.path.join(libero2v_base_path, "annotation/val"),
++    video_path=libero2v_base_path, fps_downsample_ratio=1, num_action_per_chunk=8, cam_ids=[0],
++    accumulate_action=False, video_size=[256, 256], val_start_frame_interval=1, mode="train",
++)
++libero_cmd2v_9frame_256_val_dataset = L(Dataset_LIBERO_Cmd2V)(
++    train_annotation_path=os.path.join(libero2v_base_path, "annotation/train"),
++    val_annotation_path=os.path.join(libero2v_base_path, "annotation/val"),
++    test_annotation_path=os.path.join(libero2v_base_path, "annotation/val"),
++    video_path=libero2v_base_path, fps_downsample_ratio=1, num_action_per_chunk=8, cam_ids=[0],
++    accumulate_action=False, video_size=[256, 256], val_start_frame_interval=1, mode="val",
++)
+diff --git a/cosmos_predict2/_src/predict2/models/text2world_model_rectified_flow.py b/cosmos_predict2/_src/predict2/models/text2world_model_rectified_flow.py
+index 95d5130..2b4f41e 100644
+--- a/cosmos_predict2/_src/predict2/models/text2world_model_rectified_flow.py
++++ b/cosmos_predict2/_src/predict2/models/text2world_model_rectified_flow.py
+@@ -813,7 +813,7 @@ class Text2WorldModelRectifiedFlow(ImaginaireModel):
+ 
+         # Latent state
+         raw_state = data_batch[self.input_image_key if is_image_batch else self.input_data_key]
+-        latent_state = self.encode(raw_state).contiguous().float()
++        latent_state = (data_batch["latent_cache"].to(raw_state.device) if "latent_cache" in data_batch else self.encode(raw_state)).contiguous().float()
+ 
+         # Condition
+         condition = self.conditioner(data_batch)
+diff --git a/cosmos_predict2/experiments/base/action.py b/cosmos_predict2/experiments/base/action.py
+index d613ffc..b4ec85c 100644
+--- a/cosmos_predict2/experiments/base/action.py
++++ b/cosmos_predict2/experiments/base/action.py
+@@ -127,9 +127,53 @@ ac_reason_embeddings_rectified_flow_2b_256_320 = LazyDict(
+     flags={"allow_objects": True},
+ )
+ 
++# vla_rl: LIBERO post-training of the released robot/action-cond model, conditioned on commanded VLA actions.
++import copy as _copy
++from cosmos_predict2._src.imaginaire.utils.checkpoint_db import get_checkpoint_uri as _ckpt_uri
++
++ac_libero_cmd_2b_256 = _copy.deepcopy(ac_reason_embeddings_rectified_flow_2b_256_320)
++def _swap_data(d):
++    if hasattr(d, "keys") and "override /data_train" in d.keys():
++        return {"override /data_train": "libero_cmd_13frame_256_train"}
++    if hasattr(d, "keys") and "override /data_val" in d.keys():
++        return {"override /data_val": "libero_cmd_13frame_256_val"}
++    return d
++ac_libero_cmd_2b_256["defaults"] = [_swap_data(d) for d in ac_libero_cmd_2b_256["defaults"]]
++ac_libero_cmd_2b_256["job"]["name"] = "2b_libero_cmd_action_conditioned"
++ac_libero_cmd_2b_256["optimizer"]["lr"] = 1e-4
++ac_libero_cmd_2b_256["checkpoint"]["load_path"] = _ckpt_uri(
++    "hf://nvidia/Cosmos-Predict2.5-2B/robot/action-cond/38c6c645-7d41-4560-8eeb-6f4ddc0e6574_ema_bf16.pt")
++ac_libero_cmd_2b_256["checkpoint"]["save_iter"] = 2_000
++for _k in ("dataset",):
++    ac_libero_cmd_2b_256["dataloader_train"][_k] = dict(gripper_rescale_factor=1, num_action_per_chunk=12, fps_downsample_ratio=1, video_size=[256, 256])
++ac_libero_cmd_2b_256["dataloader_train"]["sampler"]["dataset"] = dict(gripper_rescale_factor=1, num_action_per_chunk=12, fps_downsample_ratio=1, video_size=[256, 256])
++
++# vla_rl: two-view LIBERO world model (third-person | wrist, 256x512), initialised from the single-view LIBERO
++# post-trained checkpoint given by $VLA_RL_INIT (default: iteration 20000 of ac_libero_cmd_2b_256)
++import os as _os
++ac_libero_cmd2v_2b_256 = _copy.deepcopy(ac_libero_cmd_2b_256)
++def _swap_data2v(d):
++    if hasattr(d, "keys") and "override /data_train" in d.keys():
++        return {"override /data_train": "libero_cmd2v_9frame_256_train"}
++    if hasattr(d, "keys") and "override /data_val" in d.keys():
++        return {"override /data_val": "libero_cmd2v_9frame_256_val"}
++    return d
++ac_libero_cmd2v_2b_256["defaults"] = [_swap_data2v(d) for d in ac_libero_cmd2v_2b_256["defaults"]]
++ac_libero_cmd2v_2b_256["job"]["name"] = _os.environ.get("VLA_RL_JOB", "2b_libero_cmd2v_action_conditioned")
++ac_libero_cmd2v_2b_256["checkpoint"]["load_path"] = _os.environ.get("VLA_RL_INIT",
++    _os.environ.get("DREAMREPAIR_HOME", ".") + "/log/cosmos_out/cosmos_predict2_action_conditioned/cosmos_predict_v2p5/"
++    "2b_libero_cmd_action_conditioned/checkpoints/iter_000020000/model_ema_bf16.pt")
++# 8 commands per chunk (9 frames, 1 + 2 latent frames), the action chunk of VLA-Adapter-Pro and OpenVLA-OFT; the action
++# embedder reads 4 commands per latent frame, so the single-view weights load unchanged
++ac_libero_cmd2v_2b_256["model"]["config"]["state_t"] = 1 + 8 // 4
++ac_libero_cmd2v_2b_256["model"]["config"]["net"]["num_action_per_chunk"] = 8
++ac_libero_cmd2v_2b_256["model"]["config"]["net"]["action_dim"] = int(_os.environ.get("VLA_RL_ACTION_DIM", 7))
++ac_libero_cmd2v_2b_256["dataloader_train"]["dataset"] = dict(gripper_rescale_factor=1, num_action_per_chunk=8, fps_downsample_ratio=1, video_size=[256, 256])
++ac_libero_cmd2v_2b_256["dataloader_train"]["sampler"]["dataset"] = dict(gripper_rescale_factor=1, num_action_per_chunk=8, fps_downsample_ratio=1, video_size=[256, 256])
++
+ cs = ConfigStore.instance()
+ 
+-for _item in [ac_reason_embeddings_rectified_flow_2b_256_320]:
++for _item in [ac_reason_embeddings_rectified_flow_2b_256_320, ac_libero_cmd_2b_256, ac_libero_cmd2v_2b_256]:
+     # Get the experiment name from the global variable
+     experiment_name = [name.lower() for name, value in globals().items() if value is _item][0]  # noqa: RUF015
+ 

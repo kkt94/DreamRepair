@@ -1,0 +1,11 @@
+log/
+data/
+__pycache__/
+*.pyc
+*.pt
+*.npz
+.venv/
+third_party/cosmos-predict2.5/*
+!third_party/cosmos-predict2.5/changes.patch
+!third_party/cosmos-predict2.5/BASE_COMMIT
+!third_party/cosmos-predict2.5/new_files/
